@@ -1,0 +1,49 @@
+{
+  "entities": {
+    "HfConnectionSecret": {
+      "title": "HfConnectionSecret",
+      "description": "Stores an authenticated user's Hugging Face access token and verified username strictly isolated to their own account so sessions persist across page refreshes.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "hfToken": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 512,
+          "description": "User-provided Hugging Face access token."
+        },
+        "hfUsername": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Verified Hugging Face username returned by whoami."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the connection record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the connection record was last updated."
+        }
+      },
+      "required": ["userId", "hfToken", "hfUsername", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/secrets/{secretId}": {
+      "schema": {
+        "$ref": "#/entities/HfConnectionSecret"
+      },
+      "description": "Owner-isolated Hugging Face token document stored strictly at secretId='huggingface'."
+    }
+  }
+}

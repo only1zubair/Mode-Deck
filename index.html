@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ModelDeck — Hugging Face Model Card & Prompt Workbench</title>
+    <meta
+      name="description"
+      content="Connect to Hugging Face, inspect fine-tuned models, generate system prompts and Hugging Face model cards with AI analysis, run real-time benchmarks, and push directly to your repositories."
+    />
+    <meta property="og:title" content="ModelDeck — Hugging Face Model Card & Prompt Workbench" />
+    <meta
+      property="og:description"
+      content="Connect to Hugging Face, inspect fine-tuned models, generate system prompts and Hugging Face model cards with AI analysis, run real-time benchmarks, and push directly to your repositories."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('modeldeck_theme');
+          if (saved === 'light') {
+            document.documentElement.classList.remove('dark');
+          } else {
+            document.documentElement.classList.add('dark');
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-white text-[#1D1D1F] dark:bg-black dark:text-[#F5F5F7] antialiased transition-colors duration-300">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

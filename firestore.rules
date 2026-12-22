@@ -1,0 +1,76 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny all reads and writes by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn()
+        && request.auth.uid == userId
+        && request.auth.token.email_verified == true;
+    }
+
+    function isValidHfSecret(data, userId) {
+      return data.keys().hasAll(['userId', 'hfToken', 'hfUsername', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'hfToken', 'hfUsername', 'createdAt', 'updatedAt'])
+        && data.userId is string
+        && data.userId == userId
+        && isValidId(data.userId)
+        && data.hfToken is string
+        && data.hfToken.size() >= 5
+        && data.hfToken.size() <= 512
+        && data.hfUsername is string
+        && data.hfUsername.size() >= 1
+        && data.hfUsername.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Strictly owner-isolated Hugging Face token document
+    match /users/{userId}/secrets/{secretId} {
+      allow get: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && secretId == 'huggingface';
+
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && secretId == 'huggingface'
+        && isValidHfSecret(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && secretId == 'huggingface'
+        && isValidHfSecret(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['hfToken', 'hfUsername', 'updatedAt']);
+
+      allow delete: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && secretId == 'huggingface';
+    }
+  }
+}

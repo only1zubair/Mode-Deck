@@ -1,0 +1,6 @@
+{
+  "name": "ModelDeck",
+  "description": "Connect to Hugging Face, inspect fine-tuned models, generate system prompts and Hugging Face model cards with AI analysis, run real-time benchmarks, and push directly to your repositories.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
