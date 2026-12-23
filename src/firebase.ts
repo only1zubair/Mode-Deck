@@ -1,3 +1,4 @@
+import { getAnalytics, isSupported } from 'firebase/analytics';
 import { initializeApp } from 'firebase/app';
 import { GoogleAuthProvider, getAuth, signInWithPopup, signOut } from 'firebase/auth';
 import {
@@ -6,18 +7,62 @@ import {
   getDoc,
   getDocFromServer,
   getFirestore,
+  initializeFirestore,
   serverTimestamp,
   setDoc,
   updateDoc,
 } from 'firebase/firestore';
-import firebaseConfig from '../firebase-applet-config.json';
 import type { ThemePreference, UserProfile, WorkspaceTab } from './types';
 
+// User-provided Firebase web app configuration (project: model-deck-248)
+const firebaseConfig = {
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || 'AIzaSyC5Iqg2rwCgAwmsTrSR4V_TEN21Fo_RtBs',
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || 'model-deck-248.firebaseapp.com',
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || 'model-deck-248',
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || 'model-deck-248.firebasestorage.app',
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '1089935611693',
+  appId: import.meta.env.VITE_FIREBASE_APP_ID || '1:1089935611693:web:0800f06652f2e43780a5a4',
+  measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || 'G-TEQYDSLEVM',
+};
+
+const firestoreDatabaseId = (import.meta.env.VITE_FIREBASE_DATABASE_ID || '').trim();
+
+const targetDatabaseId =
+  firestoreDatabaseId && firestoreDatabaseId !== '(default)'
+    ? firestoreDatabaseId
+    : undefined;
+
+function createFirestoreDb() {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        experimentalAutoDetectLongPolling: true,
+      },
+      targetDatabaseId
+    );
+  } catch {
+    return targetDatabaseId ? getFirestore(app, targetDatabaseId) : getFirestore(app);
+  }
+}
+
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = createFirestoreDb();
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+if (typeof window !== 'undefined') {
+  isSupported()
+    .then((supported) => {
+      if (supported) {
+        getAnalytics(app);
+      }
+    })
+    .catch(() => {
+      // Analytics is optional (may be blocked by ad blockers or iframe policies).
+    });
+}
 
 export const HF_TOKEN_MIN_LEN = 5;
 export const HF_TOKEN_MAX_LEN = 512;
@@ -94,11 +139,28 @@ export function handleFirestoreError(
 }
 
 async function testConnection() {
+  const checkOnce = () => getDocFromServer(doc(db, 'test', 'connection'));
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    await checkOnce();
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+    const message = error instanceof Error ? error.message : String(error);
+    // PERMISSION_DENIED means Firestore IS reachable and rules are active.
+    if (message.includes('the client is offline')) {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        return;
+      }
+      // Retry once after allowing long-polling auto-detection to settle.
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      try {
+        await checkOnce();
+      } catch (retryError) {
+        const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+        if (retryMessage.includes('the client is offline')) {
+          console.error(
+            `Unable to reach Firestore (project: ${firebaseConfig.projectId}, database: ${targetDatabaseId ?? '(default)'}). ${retryMessage}`
+          );
+        }
+      }
     }
   }
 }
