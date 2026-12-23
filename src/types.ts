@@ -118,11 +118,19 @@ export interface ModelAnalysisResult {
   evaluationPrompts: EvaluationPromptSuggestion[];
 }
 
+export interface AssistantActivityStep {
+  id: string;
+  label: string;
+  detail?: string;
+  status: 'running' | 'done';
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   timestamp: number;
+  activity?: AssistantActivityStep[];
   patch?: {
     target: 'systemPrompt' | 'modelCard';
     summary: string;
@@ -163,3 +171,48 @@ export interface BenchmarkRun {
 }
 
 export type WorkspaceTab = 'overview' | 'system-prompt' | 'model-card' | 'benchmarks' | 'assistant';
+
+export type ActiveWorkspaceTab = WorkspaceTab | 'proof';
+
+export type ThemePreference = 'system' | 'light' | 'dark';
+
+export interface UserProfile {
+  displayName: string;
+  handle: string;
+  role: string;
+  organization: string;
+  bio: string;
+  photoUrl?: string;
+  defaultTheme: ThemePreference;
+  defaultTab: WorkspaceTab;
+}
+
+export interface ProofSideResult {
+  modelId: string;
+  output: string;
+  ttftMs: number | null;
+  totalLatencyMs: number;
+  tokensPerSec: number | null;
+  status: 'pending' | 'streaming' | 'scoring' | 'done' | 'error';
+  error?: string;
+  evaluation?: BenchmarkEvaluation;
+}
+
+export interface ProofPromptPair {
+  id: string;
+  prompt: string;
+  base: ProofSideResult;
+  candidate: ProofSideResult;
+}
+
+export interface ProofReport {
+  id: string;
+  createdAt: number;
+  packName: string;
+  baseModelId: string;
+  candidateModelId: string;
+  systemPromptUsed: boolean;
+  pairs: ProofPromptPair[];
+}
+
+

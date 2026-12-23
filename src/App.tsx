@@ -4,6 +4,7 @@ import {
   Activity,
   Archive,
   ArrowLeftRight,
+  Award,
   ChevronRight,
   FileCode2,
   FileText,
@@ -17,24 +18,31 @@ import {
   Moon,
   PanelLeft,
   Search,
+  Share2,
   Sun,
   Upload,
   X,
 } from 'lucide-react';
 import type {
+  ActiveWorkspaceTab,
+  AssistantActivityStep,
   BenchmarkRun,
   ChatMessage,
   HfModelDetails,
   HfModelSummary,
   HfUser,
   ModelAnalysisResult,
-  WorkspaceTab,
+  ProofReport,
+  UserProfile,
 } from './types';
 import {
   auth,
   deleteSavedHfToken,
+  deleteUserProfile,
   loadSavedHfToken,
+  loadUserProfile,
   saveHfTokenToFirestore,
+  saveUserProfile,
   signInWithGoogle,
   signOutFirebase,
 } from './firebase';
@@ -46,16 +54,41 @@ import {
   verifyHfToken,
 } from './utils/api';
 import { downloadBundleZip } from './utils/formatters';
+import {
+  deleteLocalAvatar,
+  loadLocalAvatar,
+  resolveAvatarUrl,
+  saveLocalAvatar,
+} from './utils/avatar';
 import { AssistantPanel } from './components/AssistantPanel';
 import { BenchmarksPanel } from './components/BenchmarksPanel';
 import { CompareModelsPanel } from './components/CompareModelsPanel';
 import { ConnectModal } from './components/ConnectModal';
 import { DailyPulseSection } from './components/DailyPulseSection';
 import { DocumentEditor } from './components/DocumentEditor';
+import { LandingDetailsSection } from './components/LandingDetailsSection';
 import { ModelBrowser } from './components/ModelBrowser';
 import { ModelsCatalogPanel } from './components/ModelsCatalogPanel';
 import { OverviewPanel } from './components/OverviewPanel';
+import { PricingModal } from './components/PricingModal';
+import { ProfileSettingsPanel } from './components/ProfileSettingsPanel';
+import { ProofPanel } from './components/ProofPanel';
 import { PushModal } from './components/PushModal';
+import { ShareModal } from './components/ShareModal';
+import {
+  FREE_DAILY_LIMITS,
+  incrementDailyUsage,
+  isQuotaReached,
+  loadDailyUsage,
+  type DailyUsageSnapshot,
+} from './utils/billing';
+import {
+  captureReferralCode,
+  loadGrowthState,
+  parseInitialDeepLink,
+  recordShareAction,
+  type GrowthState,
+} from './utils/growthAlgorithm';
 import {
   loadAndRecordDailyVisit,
   markDailyGoalComplete,
@@ -63,11 +96,12 @@ import {
   type DailyState,
 } from './utils/dailyAlgorithm';
 
-const WORKSPACE_TABS: Array<{ id: WorkspaceTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+const WORKSPACE_TABS: Array<{ id: ActiveWorkspaceTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'overview', label: 'Overview', icon: LayoutGrid },
   { id: 'system-prompt', label: 'System Prompt', icon: FileCode2 },
   { id: 'model-card', label: 'Model Card', icon: FileText },
   { id: 'benchmarks', label: 'Benchmarks', icon: Activity },
+  { id: 'proof', label: 'Proof', icon: Award },
   { id: 'assistant', label: 'Assistant', icon: MessageSquare },
 ];
 
@@ -83,6 +117,11 @@ export default function App() {
   const [hfUser, setHfUser] = useState<HfUser | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
+  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [localAvatar, setLocalAvatar] = useState<string | null>(null);
+  const [headerAvatarFailed, setHeaderAvatarFailed] = useState<string | null>(null);
+  const [hfHeaderAvatarFailed, setHfHeaderAvatarFailed] = useState<string | null>(null);
   const [cloudSynced, setCloudSynced] = useState(false);
   const hfTokenRef = useRef<string | null>(null);
   const hfUserRef = useRef<HfUser | null>(null);
@@ -145,7 +184,7 @@ export default function App() {
   const [modelsError, setModelsError] = useState<string | null>(null);
 
   // Selected model & per-model workspace state
-  const [viewMode, setViewMode] = useState<'workspace' | 'catalog' | 'compare'>('workspace');
+  const [viewMode, setViewMode] = useState<'workspace' | 'catalog' | 'compare' | 'settings'>('workspace');
   const [selectedModelId, setSelectedModelId] = useState<string | null>(null);
   const [modelDetails, setModelDetails] = useState<HfModelDetails | null>(null);
   const [detailsCache, setDetailsCache] = useState<Record<string, HfModelDetails>>({});
@@ -153,23 +192,54 @@ export default function App() {
   const [detailsError, setDetailsError] = useState<string | null>(null);
 
   // Generated artifacts & analysis keyed in memory per repo
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('overview');
+  const [activeTab, setActiveTab] = useState<ActiveWorkspaceTab>('overview');
   const [analysisMap, setAnalysisMap] = useState<Record<string, ModelAnalysisResult>>({});
   const [systemPromptMap, setSystemPromptMap] = useState<Record<string, string>>({});
   const [modelCardMap, setModelCardMap] = useState<Record<string, string>>({});
   const [chatMap, setChatMap] = useState<Record<string, ChatMessage[]>>({});
   const [appliedPatches, setAppliedPatches] = useState<Set<string>>(new Set());
   const [runsMap, setRunsMap] = useState<Record<string, BenchmarkRun[]>>({});
+  const [proofMap, setProofMap] = useState<Record<string, ProofReport>>({});
 
   const [analyzing, setAnalyzing] = useState(false);
   const [analyzeProgressBytes, setAnalyzeProgressBytes] = useState(0);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
   const [chatLoading, setChatLoading] = useState(false);
+  const [chatActivity, setChatActivity] = useState<AssistantActivityStep[]>([]);
   const [chatError, setChatError] = useState<string | null>(null);
   const [exportingZip, setExportingZip] = useState(false);
   const [quickRepoInput, setQuickRepoInput] = useState('');
   const [dailyState, setDailyState] = useState<DailyState>(() => loadAndRecordDailyVisit());
   const [comparePromptSeed, setComparePromptSeed] = useState<string | undefined>(undefined);
+  const [usage, setUsage] = useState<DailyUsageSnapshot>(() => loadDailyUsage());
+  const [growthState, setGrowthState] = useState<GrowthState>(() => loadGrowthState());
+  const growthStateRef = useRef<GrowthState>(growthState);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [pricingOpen, setPricingOpen] = useState(false);
+  const [pricingReason, setPricingReason] = useState<string | null>(null);
+  const deepLinkHandledRef = useRef(false);
+
+  useEffect(() => {
+    growthStateRef.current = growthState;
+  }, [growthState]);
+
+  const openPricingModal = useCallback((reason?: string) => {
+    setPricingReason(reason ?? null);
+    setPricingOpen(true);
+  }, []);
+
+  const handleRecordShare = useCallback((actionKey: string) => {
+    const result = recordShareAction(growthStateRef.current, actionKey);
+    growthStateRef.current = result.state;
+    setGrowthState(result.state);
+    return result.bonusGranted;
+  }, []);
+
+  const handleBentoPointerMove = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    e.currentTarget.style.setProperty('--spot-x', `${e.clientX - rect.left}px`);
+    e.currentTarget.style.setProperty('--spot-y', `${e.clientY - rect.top}px`);
+  }, []);
 
   const loadModels = useCallback(
     async (overrideScope?: string, overrideSearch?: string) => {
@@ -223,15 +293,43 @@ export default function App() {
       .finally(() => setModelsLoading(false));
   }, []);
 
-  // Optional Firebase Auth listener — restores saved HF token across refreshes when signed in
+  // Strict auth gate: redirect away from profile settings if signed out
+  useEffect(() => {
+    if (!authLoading && !firebaseUser && viewMode === 'settings') {
+      setViewMode('workspace');
+    }
+  }, [authLoading, firebaseUser, viewMode]);
+
+  // Optional Firebase Auth listener — restores saved HF token & profile across refreshes when signed in
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       setFirebaseUser(fbUser);
       setAuthLoading(false);
       if (!fbUser) {
         setCloudSynced(false);
+        setUserProfile(null);
+        setLocalAvatar(null);
+        setHeaderAvatarFailed(null);
+        setProfileLoading(false);
         return;
       }
+
+      setLocalAvatar(loadLocalAvatar(fbUser.uid));
+      setHeaderAvatarFailed(null);
+      setProfileLoading(true);
+      loadUserProfile(fbUser.uid)
+        .then((loaded) => {
+          setUserProfile(loaded);
+          if (loaded?.defaultTheme === 'light') setIsDark(false);
+          else if (loaded?.defaultTheme === 'dark') setIsDark(true);
+        })
+        .catch(() => {
+          setUserProfile(null);
+        })
+        .finally(() => {
+          setProfileLoading(false);
+        });
+
       try {
         if (hfTokenRef.current && hfUserRef.current) {
           // User already entered a token in this session before signing in; sync it
@@ -283,6 +381,49 @@ export default function App() {
   const handleGoogleSignOut = async () => {
     await signOutFirebase();
     setCloudSynced(false);
+    setUserProfile(null);
+    setLocalAvatar(null);
+    setHeaderAvatarFailed(null);
+    setViewMode((prev) => (prev === 'settings' ? 'workspace' : prev));
+  };
+
+  const handleSaveProfile = async (next: UserProfile) => {
+    if (!firebaseUser) {
+      throw new Error('Sign in with Google to save profile settings.');
+    }
+    const saved = await saveUserProfile(firebaseUser.uid, next);
+    setUserProfile(saved);
+    setHeaderAvatarFailed(null);
+    if (saved.defaultTheme === 'light') {
+      setIsDark(false);
+    } else if (saved.defaultTheme === 'dark') {
+      setIsDark(true);
+    } else if (typeof window !== 'undefined' && window.matchMedia) {
+      setIsDark(window.matchMedia('(prefers-color-scheme: dark)').matches);
+    }
+  };
+
+  const handleSaveLocalAvatar = (dataUrl: string) => {
+    if (!firebaseUser) return;
+    saveLocalAvatar(firebaseUser.uid, dataUrl);
+    setLocalAvatar(dataUrl);
+    setHeaderAvatarFailed(null);
+  };
+
+  const handleClearLocalAvatar = () => {
+    if (!firebaseUser) return;
+    deleteLocalAvatar(firebaseUser.uid);
+    setLocalAvatar(null);
+    setHeaderAvatarFailed(null);
+  };
+
+  const handleDeleteProfile = async () => {
+    if (!firebaseUser) return;
+    await deleteUserProfile(firebaseUser.uid);
+    deleteLocalAvatar(firebaseUser.uid);
+    setUserProfile(null);
+    setLocalAvatar(null);
+    setHeaderAvatarFailed(null);
   };
 
   const handleScopeChange = (nextScope: string) => {
@@ -298,7 +439,7 @@ export default function App() {
       setDetailsError(null);
       setAnalyzeError(null);
       setChatError(null);
-      setActiveTab('overview');
+      setActiveTab(userProfile?.defaultTab ?? 'overview');
       setMobileSidebarOpen(false);
       try {
         const cached = detailsCache[repoId];
@@ -319,14 +460,41 @@ export default function App() {
         setDetailsLoading(false);
       }
     },
-    [hfToken, detailsCache]
+    [hfToken, detailsCache, userProfile?.defaultTab]
   );
+
+  // Hydrate shared deep links (?model=, ?tab=, ?view=compare) and capture ?ref= attribution once
+  useEffect(() => {
+    if (deepLinkHandledRef.current) return;
+    deepLinkHandledRef.current = true;
+    const link = parseInitialDeepLink();
+    if (link.refCode) {
+      const next = captureReferralCode(link.refCode);
+      growthStateRef.current = next;
+      setGrowthState(next);
+      try {
+        const cleanUrl = new URL(window.location.href);
+        cleanUrl.searchParams.delete('ref');
+        window.history.replaceState({}, '', cleanUrl.toString());
+      } catch {
+        // ignore history errors
+      }
+    }
+    if (link.modelId) {
+      void handleSelectModel(link.modelId).then(() => {
+        if (link.tab) setActiveTab(link.tab);
+      });
+    } else if (link.compare) {
+      setViewMode('compare');
+    }
+  }, [handleSelectModel]);
 
   const handleCacheDetails = useCallback((details: HfModelDetails) => {
     setDetailsCache((prev) => ({ ...prev, [details.id]: details }));
   }, []);
 
   const handleAppendRun = useCallback((modelId: string, run: BenchmarkRun) => {
+    setUsage(incrementDailyUsage('benchmark'));
     setRunsMap((prev) => ({
       ...prev,
       [modelId]: [run, ...(prev[modelId] ?? [])],
@@ -351,9 +519,42 @@ export default function App() {
   const currentModelCard = selectedModelId ? modelCardMap[selectedModelId] ?? '' : '';
   const currentChat = selectedModelId ? chatMap[selectedModelId] ?? [] : [];
   const currentRuns = selectedModelId ? runsMap[selectedModelId] ?? [] : [];
+  const currentProof = selectedModelId ? proofMap[selectedModelId] ?? null : null;
+
+  const handleInsertProofIntoReadme = useCallback(
+    (proofMarkdown: string) => {
+      if (!selectedModelId) return;
+      setModelCardMap((prev) => {
+        const existing = (prev[selectedModelId] ?? '').trim();
+        const heading = '## Base vs. Fine-Tune Evaluation Proof';
+        let updated: string;
+        if (!existing) {
+          updated = `# ${selectedModelId}\n\n${proofMarkdown}\n`;
+        } else if (existing.includes(heading)) {
+          const idx = existing.indexOf(heading);
+          const rest = existing.slice(idx + heading.length);
+          const nextSectionRel = rest.search(/\n## /);
+          const suffix = nextSectionRel >= 0 ? rest.slice(nextSectionRel) : '';
+          updated = `${existing.slice(0, idx).trimEnd()}\n\n${proofMarkdown}${suffix}\n`;
+        } else {
+          updated = `${existing}\n\n${proofMarkdown}\n`;
+        }
+        return { ...prev, [selectedModelId]: updated };
+      });
+      setActiveTab('model-card');
+    },
+    [selectedModelId]
+  );
 
   const handleAnalyze = async (notes?: { userNotes: string; targetAudience: string; domainFocus: string }) => {
     if (!modelDetails || analyzing) return;
+    if (isQuotaReached(usage, 'analyze', growthState.bonusEarnedToday)) {
+      const totalAllowed = FREE_DAILY_LIMITS.analyze + growthState.bonusEarnedToday;
+      openPricingModal(
+        `You've used today's ${totalAllowed} AI model analyses. Share ModelDeck to unlock bonus daily runs, or upgrade to Pro for unlimited analyses.`
+      );
+      return;
+    }
     setAnalyzing(true);
     setAnalyzeProgressBytes(0);
     setAnalyzeError(null);
@@ -361,6 +562,7 @@ export default function App() {
       const result = await analyzeModelWithAi(modelDetails, notes ?? {}, (bytes) => {
         setAnalyzeProgressBytes(bytes);
       });
+      setUsage(incrementDailyUsage('analyze'));
       setAnalysisMap((prev) => ({ ...prev, [modelDetails.id]: result }));
       setSystemPromptMap((prev) => ({ ...prev, [modelDetails.id]: result.systemPrompt }));
       setModelCardMap((prev) => ({ ...prev, [modelDetails.id]: result.modelCard }));
@@ -375,6 +577,13 @@ export default function App() {
 
   const handleSendChat = async (message: string) => {
     if (!modelDetails || chatLoading) return;
+    if (isQuotaReached(usage, 'chat', growthState.bonusEarnedToday)) {
+      const totalAllowed = FREE_DAILY_LIMITS.chat + growthState.bonusEarnedToday;
+      openPricingModal(
+        `You've used today's ${totalAllowed} assistant messages. Share ModelDeck to unlock bonus daily runs, or upgrade to Pro for unlimited refinements.`
+      );
+      return;
+    }
     const userMsg: ChatMessage = {
       id: `msg_u_${Date.now()}`,
       role: 'user',
@@ -384,27 +593,51 @@ export default function App() {
     const nextHistory = [...currentChat, userMsg];
     setChatMap((prev) => ({ ...prev, [modelDetails.id]: nextHistory }));
     setChatLoading(true);
+    setChatActivity([]);
     setChatError(null);
+    const collectedSteps: AssistantActivityStep[] = [];
+    const upsertStep = (list: AssistantActivityStep[], step: AssistantActivityStep) => {
+      const idx = list.findIndex((item) => item.id === step.id);
+      if (idx === -1) return [...list, step];
+      const next = [...list];
+      next[idx] = step;
+      return next;
+    };
     try {
-      const res = await sendAssistantMessage({
-        model: modelDetails,
-        systemPrompt: currentSystemPrompt,
-        modelCard: currentModelCard,
-        history: currentChat,
-        message,
-      });
+      const res = await sendAssistantMessage(
+        {
+          model: modelDetails,
+          systemPrompt: currentSystemPrompt,
+          modelCard: currentModelCard,
+          history: currentChat,
+          message,
+        },
+        (step) => {
+          const idx = collectedSteps.findIndex((item) => item.id === step.id);
+          if (idx === -1) collectedSteps.push(step);
+          else collectedSteps[idx] = step;
+          setChatActivity((prev) => upsertStep(prev, step));
+        }
+      );
+      const finalActivity =
+        res.activity && res.activity.length > 0
+          ? res.activity
+          : collectedSteps.map((s) => ({ ...s, status: 'done' as const }));
       const assistantMsg: ChatMessage = {
         id: `msg_a_${Date.now()}`,
         role: 'assistant',
         content: res.reply,
         timestamp: Date.now(),
+        activity: finalActivity.length > 0 ? finalActivity : undefined,
         patch: res.patch,
       };
+      setUsage(incrementDailyUsage('chat'));
       setChatMap((prev) => ({ ...prev, [modelDetails.id]: [...nextHistory, assistantMsg] }));
     } catch (err) {
       setChatError(err instanceof Error ? err.message : 'Assistant request failed.');
     } finally {
       setChatLoading(false);
+      setChatActivity([]);
     }
   };
 
@@ -574,7 +807,65 @@ export default function App() {
             </button>
           )}
 
+          <button
+            type="button"
+            onClick={() => setShareOpen(true)}
+            title="Share ModelDeck & unlock bonus runs"
+            aria-label="Share"
+            className="liquid-glass-pill inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] rounded-full whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Share2 className="w-3.5 h-3.5 text-[#0071E3] dark:text-[#2997FF]" />
+            <span className="hidden md:inline">Share</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openPricingModal()}
+            className="hidden sm:inline-flex items-center px-3 py-1.5 text-[12px] font-medium text-[#6E6E73] dark:text-[#A1A1A6] hover:text-[#1D1D1F] dark:hover:text-white rounded-lg hover:bg-black/[0.05] dark:hover:bg-white/[0.08] whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Pricing
+          </button>
+
           <span className="hidden sm:block h-4 w-px bg-black/[0.1] dark:bg-white/[0.12] mx-0.5 shrink-0" aria-hidden="true" />
+
+          {firebaseUser && (() => {
+            const candidate = resolveAvatarUrl(localAvatar, userProfile?.photoUrl, firebaseUser.photoURL);
+            const activeSrc =
+              candidate && candidate !== headerAvatarFailed
+                ? candidate
+                : firebaseUser.photoURL && firebaseUser.photoURL !== headerAvatarFailed
+                ? firebaseUser.photoURL
+                : null;
+            return (
+              <button
+                type="button"
+                onClick={() => setViewMode('settings')}
+                title="Profile & Settings"
+                aria-label="Profile & Settings"
+                className={`inline-flex items-center justify-center w-8 h-8 rounded-full overflow-hidden shrink-0 cursor-pointer transition-all ${
+                  viewMode === 'settings'
+                    ? 'ring-2 ring-[#0071E3] dark:ring-[#2997FF] ring-offset-2 ring-offset-white dark:ring-offset-[#0A0A0C]'
+                    : 'ring-1 ring-black/[0.1] dark:ring-white/[0.14] hover:ring-[#0071E3]/60 dark:hover:ring-[#2997FF]/60'
+                }`}
+              >
+                {activeSrc ? (
+                  <img
+                    src={activeSrc}
+                    alt={userProfile?.displayName || firebaseUser.displayName || 'Profile'}
+                    referrerPolicy="no-referrer"
+                    onError={() => setHeaderAvatarFailed(activeSrc)}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <span className="w-full h-full bg-[#0071E3] text-white text-[11px] font-semibold flex items-center justify-center">
+                    {(userProfile?.displayName || firebaseUser.displayName || firebaseUser.email || 'U')
+                      .slice(0, 2)
+                      .toUpperCase()}
+                  </span>
+                )}
+              </button>
+            );
+          })()}
 
           <button
             type="button"
@@ -587,18 +878,30 @@ export default function App() {
           >
             {hfUser ? (
               <>
-                {hfUser.avatarUrl ? (
-                  <img
-                    src={hfUser.avatarUrl}
-                    alt={hfUser.name}
-                    referrerPolicy="no-referrer"
-                    className="w-5.5 h-5.5 rounded-full object-cover border border-black/[0.08] dark:border-white/[0.12] shrink-0"
-                  />
-                ) : (
-                  <span className="w-5.5 h-5.5 rounded-full bg-[#0071E3] text-white text-[10px] font-semibold flex items-center justify-center shrink-0">
-                    {hfUser.name.slice(0, 2).toUpperCase()}
-                  </span>
-                )}
+                {(() => {
+                  const raw = hfUser.avatarUrl?.trim();
+                  const normalized = raw
+                    ? raw.startsWith('/')
+                      ? `https://huggingface.co${raw}`
+                      : raw.startsWith('https://')
+                      ? raw
+                      : null
+                    : null;
+                  const hfSrc = normalized && normalized !== hfHeaderAvatarFailed ? normalized : null;
+                  return hfSrc ? (
+                    <img
+                      src={hfSrc}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      onError={() => setHfHeaderAvatarFailed(hfSrc)}
+                      className="w-5.5 h-5.5 rounded-full object-cover border border-black/[0.08] dark:border-white/[0.12] shrink-0"
+                    />
+                  ) : (
+                    <span className="w-5.5 h-5.5 rounded-full bg-[#0071E3] text-white text-[10px] font-semibold flex items-center justify-center shrink-0">
+                      {(hfUser.fullname || hfUser.name).slice(0, 2).toUpperCase()}
+                    </span>
+                  );
+                })()}
                 <span className="max-w-[110px] truncate">{hfUser.name}</span>
               </>
             ) : (
@@ -725,6 +1028,27 @@ export default function App() {
                 isDark={isDark}
               />
             </div>
+          ) : viewMode === 'settings' && firebaseUser ? (
+            <div className="flex-1 min-h-0 overflow-y-auto workbench-scroll">
+              <ProfileSettingsPanel
+                firebaseUser={firebaseUser}
+                profile={userProfile}
+                profileLoading={profileLoading}
+                localAvatar={localAvatar}
+                hfUser={hfUser}
+                cloudSynced={cloudSynced}
+                usage={usage}
+                onSaveProfile={handleSaveProfile}
+                onSaveLocalAvatar={handleSaveLocalAvatar}
+                onClearLocalAvatar={handleClearLocalAvatar}
+                onDeleteProfile={handleDeleteProfile}
+                onOpenConnect={() => setConnectOpen(true)}
+                onDisconnectHf={handleDisconnect}
+                onOpenPricing={() => openPricingModal()}
+                onSignOut={handleGoogleSignOut}
+                onBack={() => setViewMode('workspace')}
+              />
+            </div>
           ) : detailsLoading ? (
             <div className="flex-1 flex items-center justify-center p-8">
               <div className="flex items-center gap-3 text-[15px] text-[#6E6E73] dark:text-[#A1A1A6]">
@@ -824,55 +1148,64 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => void handleSelectModel(FEATURED_PUBLIC_MODELS[0])}
-                    className="liquid-glass-card group text-left rounded-3xl p-7 space-y-3 cursor-pointer"
+                    onPointerMove={handleBentoPointerMove}
+                    className="liquid-glass-card liquid-glass-spotlight animate-bento-enter bento-delay-1 group text-left rounded-3xl p-7 cursor-pointer"
                   >
-                    <p className="text-[12px] font-medium text-[#6E6E73] dark:text-[#A1A1A6]">AI Documentation</p>
-                    <h2 className="text-[22px] font-semibold tracking-[-0.02em] leading-[1.2] text-[#1D1D1F] dark:text-[#F5F5F7]">
-                      System prompts &amp; model cards.
-                    </h2>
-                    <p className="text-[14px] leading-[1.5] text-[#6E6E73] dark:text-[#A1A1A6]">
-                      Analyzes configs, adapters, and chat templates to draft production READMEs ready for Hub.
-                    </p>
-                    <p className="pt-2 inline-flex items-center gap-0.5 text-[13px] font-medium text-[#0071E3] dark:text-[#2997FF]">
-                      Try with Qwen 2.5
-                      <ChevronRight className="w-3.5 h-3.5 transition-transform duration-300 group-hover:translate-x-1" />
-                    </p>
+                    <div className="relative z-10 space-y-3">
+                      <p className="text-[12px] font-medium text-[#6E6E73] dark:text-[#A1A1A6]">AI Documentation</p>
+                      <h2 className="text-[22px] font-semibold tracking-[-0.02em] leading-[1.2] text-[#1D1D1F] dark:text-[#F5F5F7]">
+                        System prompts &amp; model cards.
+                      </h2>
+                      <p className="text-[14px] leading-[1.5] text-[#6E6E73] dark:text-[#A1A1A6]">
+                        Analyzes configs, adapters, and chat templates to draft production READMEs ready for Hub.
+                      </p>
+                      <p className="pt-2 inline-flex items-center gap-0.5 text-[13px] font-medium text-[#0071E3] dark:text-[#2997FF]">
+                        Try with Qwen 2.5
+                        <ChevronRight className="w-3.5 h-3.5 transition-transform duration-300 group-hover:translate-x-1" />
+                      </p>
+                    </div>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => void handleSelectModel(FEATURED_PUBLIC_MODELS[1])}
-                    className="liquid-glass-card group text-left rounded-3xl p-7 space-y-3 cursor-pointer"
+                    onPointerMove={handleBentoPointerMove}
+                    className="liquid-glass-card liquid-glass-spotlight animate-bento-enter bento-delay-2 group text-left rounded-3xl p-7 cursor-pointer"
                   >
-                    <p className="text-[12px] font-medium text-[#6E6E73] dark:text-[#A1A1A6]">Live Telemetry</p>
-                    <h2 className="text-[22px] font-semibold tracking-[-0.02em] leading-[1.2] text-[#1D1D1F] dark:text-[#F5F5F7]">
-                      Real-time streaming benchmarks.
-                    </h2>
-                    <p className="text-[14px] leading-[1.5] text-[#6E6E73] dark:text-[#A1A1A6]">
-                      Measure exact time to first token, throughput, loss curves, and rubric scores in one view.
-                    </p>
-                    <p className="pt-2 inline-flex items-center gap-0.5 text-[13px] font-medium text-[#0071E3] dark:text-[#2997FF]">
-                      Try with Llama 3.2
-                      <ChevronRight className="w-3.5 h-3.5 transition-transform duration-300 group-hover:translate-x-1" />
-                    </p>
+                    <div className="relative z-10 space-y-3">
+                      <p className="text-[12px] font-medium text-[#6E6E73] dark:text-[#A1A1A6]">Live Telemetry</p>
+                      <h2 className="text-[22px] font-semibold tracking-[-0.02em] leading-[1.2] text-[#1D1D1F] dark:text-[#F5F5F7]">
+                        Real-time streaming benchmarks.
+                      </h2>
+                      <p className="text-[14px] leading-[1.5] text-[#6E6E73] dark:text-[#A1A1A6]">
+                        Measure exact time to first token, throughput, loss curves, and rubric scores in one view.
+                      </p>
+                      <p className="pt-2 inline-flex items-center gap-0.5 text-[13px] font-medium text-[#0071E3] dark:text-[#2997FF]">
+                        Try with Llama 3.2
+                        <ChevronRight className="w-3.5 h-3.5 transition-transform duration-300 group-hover:translate-x-1" />
+                      </p>
+                    </div>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => setViewMode('compare')}
-                    className="liquid-glass-card group text-left rounded-3xl p-7 space-y-3 cursor-pointer"
+                    onPointerMove={handleBentoPointerMove}
+                    className="liquid-glass-card liquid-glass-spotlight animate-bento-enter bento-delay-3 group text-left rounded-3xl p-7 cursor-pointer"
                   >
-                    <p className="text-[12px] font-medium text-[#6E6E73] dark:text-[#A1A1A6]">Side-by-Side</p>
-                    <h2 className="text-[22px] font-semibold tracking-[-0.02em] leading-[1.2] text-[#1D1D1F] dark:text-[#F5F5F7]">
-                      Head-to-head model comparison.
-                    </h2>
-                    <p className="text-[14px] leading-[1.5] text-[#6E6E73] dark:text-[#A1A1A6]">
-                      Compare parameters, training loss, benchmark tables, and parallel live responses together.
-                    </p>
-                    <p className="pt-2 inline-flex items-center gap-0.5 text-[13px] font-medium text-[#0071E3] dark:text-[#2997FF]">
-                      Open comparison
-                      <ChevronRight className="w-3.5 h-3.5 transition-transform duration-300 group-hover:translate-x-1" />
-                    </p>
+                    <div className="relative z-10 space-y-3">
+                      <p className="text-[12px] font-medium text-[#6E6E73] dark:text-[#A1A1A6]">Side-by-Side</p>
+                      <h2 className="text-[22px] font-semibold tracking-[-0.02em] leading-[1.2] text-[#1D1D1F] dark:text-[#F5F5F7]">
+                        Head-to-head model comparison.
+                      </h2>
+                      <p className="text-[14px] leading-[1.5] text-[#6E6E73] dark:text-[#A1A1A6]">
+                        Compare parameters, training loss, benchmark tables, and parallel live responses together.
+                      </p>
+                      <p className="pt-2 inline-flex items-center gap-0.5 text-[13px] font-medium text-[#0071E3] dark:text-[#2997FF]">
+                        Open comparison
+                        <ChevronRight className="w-3.5 h-3.5 transition-transform duration-300 group-hover:translate-x-1" />
+                      </p>
+                    </div>
                   </button>
                 </div>
 
@@ -892,9 +1225,27 @@ export default function App() {
                   }}
                 />
 
+                {/* Full product overview, workflow, capabilities, privacy, FAQ & closing CTA */}
+                <LandingDetailsSection
+                  isConnected={Boolean(hfUser)}
+                  onOpenConnect={() => setConnectOpen(true)}
+                  onOpenCatalog={() => setViewMode('catalog')}
+                  onOpenCompare={() => {
+                    setViewMode('compare');
+                    setDailyState((prev) => markDailyGoalComplete(prev, 'compare'));
+                  }}
+                  onOpenPricing={() => openPricingModal()}
+                />
+
                 {/* Quiet Apple-style quick-explore links */}
                 <div className="pt-8 border-t border-black/[0.08] dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-4 text-[12px]">
-                  <span className="text-[#86868B]">Explore public models</span>
+                  <button
+                    type="button"
+                    onClick={() => openPricingModal()}
+                    className="text-[#6E6E73] dark:text-[#A1A1A6] hover:text-[#1D1D1F] dark:hover:text-white hover:underline underline-offset-2 whitespace-nowrap cursor-pointer"
+                  >
+                    Plans &amp; daily usage
+                  </button>
                   <div className="flex flex-wrap items-center gap-6">
                     {FEATURED_PUBLIC_MODELS.map((repoId) => (
                       <button
@@ -938,6 +1289,14 @@ export default function App() {
                 </nav>
 
                 <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setShareOpen(true)}
+                    className="liquid-glass-pill inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[12px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] rounded-full whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Share2 className="w-3 h-3 text-[#0071E3] dark:text-[#2997FF]" />
+                    Share
+                  </button>
                   <button
                     type="button"
                     onClick={() => setViewMode('compare')}
@@ -1033,6 +1392,23 @@ export default function App() {
                   />
                 )}
 
+                {activeTab === 'proof' && (
+                  <ProofPanel
+                    key={`pf-${modelDetails.id}`}
+                    token={hfToken}
+                    model={modelDetails}
+                    systemPrompt={currentSystemPrompt}
+                    report={currentProof}
+                    shareCode={growthState.shareCode}
+                    onReportChange={(next) =>
+                      setProofMap((prev) => ({ ...prev, [modelDetails.id]: next }))
+                    }
+                    onInsertIntoReadme={handleInsertProofIntoReadme}
+                    onOpenConnect={() => setConnectOpen(true)}
+                    onRecordShare={handleRecordShare}
+                  />
+                )}
+
                 {activeTab === 'assistant' && (
                   <div className="h-full">
                     <AssistantPanel
@@ -1040,6 +1416,7 @@ export default function App() {
                       model={modelDetails}
                       messages={currentChat}
                       loading={chatLoading}
+                      activity={chatActivity}
                       error={chatError}
                       onSend={(msg) => void handleSendChat(msg)}
                       onApplyPatch={(patch) => {
@@ -1086,6 +1463,26 @@ export default function App() {
           onOpenConnect={() => setConnectOpen(true)}
         />
       )}
+
+      <PricingModal
+        isOpen={pricingOpen}
+        onClose={() => setPricingOpen(false)}
+        usage={usage}
+        reason={pricingReason}
+        userEmail={firebaseUser?.email}
+      />
+
+      <ShareModal
+        isOpen={shareOpen}
+        onClose={() => setShareOpen(false)}
+        growthState={growthState}
+        model={modelDetails}
+        activeTab={activeTab}
+        runs={currentRuns}
+        proofReport={currentProof}
+        viewMode={viewMode}
+        onRecordShare={handleRecordShare}
+      />
     </div>
   );
 }

@@ -539,6 +539,109 @@ a.liquid-glass-blue:hover:not(:disabled)::after {
   animation: modalEnter 320ms var(--ease-apple-spring) both;
 }
 
+/* Smooth staggered entry for hero bento cards (compositor-only) */
+@keyframes bentoEnter {
+  from {
+    opacity: 0;
+    transform: translateY(22px) scale(0.972);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-bento-enter {
+  animation: bentoEnter 560ms var(--ease-apple) both;
+}
+
+.bento-delay-1 {
+  animation-delay: 80ms;
+}
+.bento-delay-2 {
+  animation-delay: 170ms;
+}
+.bento-delay-3 {
+  animation-delay: 260ms;
+}
+
+/* Interactive cursor-tracking Liquid Glass highlight & refractive edge glow */
+.liquid-glass-spotlight {
+  position: relative;
+  overflow: hidden;
+  --spot-x: 50%;
+  --spot-y: 0%;
+}
+
+.liquid-glass-spotlight::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  background: radial-gradient(
+    360px circle at var(--spot-x) var(--spot-y),
+    rgba(255, 255, 255, 0.52) 0%,
+    rgba(0, 113, 227, 0.11) 36%,
+    transparent 72%
+  );
+  transition: opacity 320ms var(--ease-apple);
+  z-index: 1;
+}
+
+.dark .liquid-glass-spotlight::before {
+  background: radial-gradient(
+    380px circle at var(--spot-x) var(--spot-y),
+    rgba(100, 210, 255, 0.22) 0%,
+    rgba(41, 151, 255, 0.14) 34%,
+    transparent 70%
+  );
+}
+
+.liquid-glass-spotlight::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  opacity: 0;
+  background: radial-gradient(
+    260px circle at var(--spot-x) var(--spot-y),
+    rgba(0, 113, 227, 0.55) 0%,
+    rgba(255, 255, 255, 0.85) 32%,
+    transparent 68%
+  );
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  transition: opacity 280ms var(--ease-apple);
+  z-index: 2;
+}
+
+.dark .liquid-glass-spotlight::after {
+  background: radial-gradient(
+    280px circle at var(--spot-x) var(--spot-y),
+    rgba(100, 210, 255, 0.72) 0%,
+    rgba(41, 151, 255, 0.45) 35%,
+    transparent 70%
+  );
+}
+
+.liquid-glass-spotlight:hover::before,
+.liquid-glass-spotlight:hover::after,
+.liquid-glass-spotlight:focus-visible::before,
+.liquid-glass-spotlight:focus-visible::after {
+  opacity: 1;
+}
+
+button.liquid-glass-spotlight:hover {
+  translate: 0 -3px;
+}
+
 /* Subtle spring spin for theme toggle icon */
 .theme-icon-spring {
   transition: rotate 420ms var(--ease-apple-spring), scale 280ms var(--ease-apple-spring);

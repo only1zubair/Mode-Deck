@@ -35,8 +35,28 @@ export function ConnectModal({
   const [loading, setLoading] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [failedHfAvatar, setFailedHfAvatar] = useState<string | null>(null);
+  const [failedFbAvatar, setFailedFbAvatar] = useState<string | null>(null);
 
   if (!isOpen) return null;
+
+  const getInitials = (label: string) => {
+    const parts = label.trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return 'HF';
+    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+    return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+  };
+
+  const normalizedHfAvatar = (() => {
+    const raw = connectedUser?.avatarUrl?.trim();
+    if (!raw) return null;
+    if (raw.startsWith('/')) return `https://huggingface.co${raw}`;
+    if (raw.startsWith('https://')) return raw;
+    return null;
+  })();
+  const hfAvatarSrc = normalizedHfAvatar && normalizedHfAvatar !== failedHfAvatar ? normalizedHfAvatar : null;
+  const fbAvatarSrc =
+    firebaseUser?.photoURL && firebaseUser.photoURL !== failedFbAvatar ? firebaseUser.photoURL : null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -118,11 +138,12 @@ export function ConnectModal({
           <div className="rounded-2xl bg-black/[0.03] dark:bg-white/[0.04] border border-black/[0.06] dark:border-white/[0.08] p-4 space-y-3">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
-                {firebaseUser?.photoURL ? (
+                {fbAvatarSrc ? (
                   <img
-                    src={firebaseUser.photoURL}
-                    alt={firebaseUser.displayName || firebaseUser.email || 'Account'}
+                    src={fbAvatarSrc}
+                    alt={firebaseUser?.displayName || firebaseUser?.email || 'Account'}
                     referrerPolicy="no-referrer"
+                    onError={() => setFailedFbAvatar(fbAvatarSrc)}
                     className="w-8 h-8 rounded-full object-cover shrink-0 border border-black/[0.08] dark:border-white/[0.1]"
                   />
                 ) : (
@@ -173,16 +194,17 @@ export function ConnectModal({
           {connectedUser ? (
             <div className="space-y-5">
               <div className="flex items-center gap-3.5 pb-5 border-b border-black/[0.06] dark:border-white/[0.08]">
-                {connectedUser.avatarUrl ? (
+                {hfAvatarSrc ? (
                   <img
-                    src={connectedUser.avatarUrl}
-                    alt={connectedUser.name}
+                    src={hfAvatarSrc}
+                    alt=""
                     referrerPolicy="no-referrer"
+                    onError={() => setFailedHfAvatar(hfAvatarSrc)}
                     className="w-12 h-12 rounded-full object-cover border border-black/[0.08] dark:border-white/[0.1] shrink-0"
                   />
                 ) : (
-                  <div className="w-12 h-12 rounded-full bg-[#0071E3] dark:bg-[#0A84FF] text-white flex items-center justify-center text-sm font-semibold shrink-0">
-                    {connectedUser.name.slice(0, 2).toUpperCase()}
+                  <div className="w-12 h-12 rounded-full bg-[#0071E3] dark:bg-[#0A84FF] text-white flex items-center justify-center text-[15px] font-semibold tracking-tight shrink-0">
+                    {getInitials(connectedUser.fullname || connectedUser.name)}
                   </div>
                 )}
                 <div className="min-w-0">

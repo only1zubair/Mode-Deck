@@ -36,6 +36,90 @@
         }
       },
       "required": ["userId", "hfToken", "hfUsername", "createdAt", "updatedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Stores an authenticated user's editable ModelDeck profile and workspace preferences strictly isolated to their own Firebase account.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "User display name shown in ModelDeck."
+        },
+        "handle": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40,
+          "pattern": "^[a-z0-9_\\-]*$",
+          "description": "Optional lowercase profile handle."
+        },
+        "role": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64,
+          "description": "Optional role or title (e.g. ML Engineer, Researcher)."
+        },
+        "organization": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80,
+          "description": "Optional team, lab, or company name."
+        },
+        "bio": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 280,
+          "description": "Short personal bio."
+        },
+        "photoUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 512,
+          "pattern": "^(https://[^\\s]+)?$",
+          "description": "Optional external HTTPS avatar URL synced across devices (no data URIs or blobs)."
+        },
+        "defaultTheme": {
+          "type": "string",
+          "enum": ["system", "light", "dark"],
+          "description": "Preferred appearance mode."
+        },
+        "defaultTab": {
+          "type": "string",
+          "enum": ["overview", "system-prompt", "model-card", "benchmarks", "assistant"],
+          "description": "Default tab opened when inspecting a model."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile record was last updated."
+        }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "handle",
+        "role",
+        "organization",
+        "bio",
+        "defaultTheme",
+        "defaultTab",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -44,6 +128,12 @@
         "$ref": "#/entities/HfConnectionSecret"
       },
       "description": "Owner-isolated Hugging Face token document stored strictly at secretId='huggingface'."
+    },
+    "/users/{userId}/profile/{profileId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Owner-isolated user profile and workspace preferences stored strictly at profileId='default'."
     }
   }
 }

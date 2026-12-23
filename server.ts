@@ -277,11 +277,20 @@ app.get('/api/hf/whoami', async (req: Request, res: Response) => {
         ? tokenRole === 'write' || hasFineGrainedWrite
         : undefined;
 
+    const normalizeHfAvatarUrl = (raw: unknown): string | undefined => {
+      if (typeof raw !== 'string') return undefined;
+      const trimmed = raw.trim();
+      if (!trimmed) return undefined;
+      if (trimmed.startsWith('/')) return `https://huggingface.co${trimmed}`;
+      if (trimmed.startsWith('https://')) return trimmed;
+      return undefined;
+    };
+
     const orgs = Array.isArray(data.orgs)
       ? data.orgs.map((org: Record<string, unknown>) => ({
           name: typeof org.name === 'string' ? org.name : '',
           fullname: typeof org.fullname === 'string' ? org.fullname : undefined,
-          avatarUrl: typeof org.avatarUrl === 'string' ? org.avatarUrl : undefined,
+          avatarUrl: normalizeHfAvatarUrl(org.avatarUrl),
           roleInOrg: typeof org.roleInOrg === 'string' ? org.roleInOrg : undefined,
         }))
       : [];
@@ -289,7 +298,7 @@ app.get('/api/hf/whoami', async (req: Request, res: Response) => {
     res.json({
       name: typeof data.name === 'string' ? data.name : '',
       fullname: typeof data.fullname === 'string' ? data.fullname : undefined,
-      avatarUrl: typeof data.avatarUrl === 'string' ? data.avatarUrl : undefined,
+      avatarUrl: normalizeHfAvatarUrl(data.avatarUrl),
       type: typeof data.type === 'string' ? data.type : undefined,
       isPro: Boolean(data.isPro),
       orgs,
@@ -650,42 +659,82 @@ app.post('/api/hf/benchmark', async (req: Request, res: Response) => {
 
   try {
     const hfClient = new InferenceClient(token);
-    const stream = hfClient.chatCompletionStream(
-      {
-        model: cleanModel,
-        messages,
-        max_tokens: safeMaxTokens,
-        temperature: safeTemp,
-      },
-      { signal: controller.signal }
-    );
+    const emitDelta = (delta: string) => {
+      if (firstTokenAt === null) {
+        firstTokenAt = performance.now();
+      }
+      fullText += delta;
+      chunkTokens += 1;
+      const elapsedMs = Math.max(performance.now() - startedAt, 1);
+      const ttftMs = Math.round(firstTokenAt - startedAt);
+      const genMs = Math.max(performance.now() - firstTokenAt, 1);
+      const estimatedTps = Number(((chunkTokens / genMs) * 1000).toFixed(1));
 
-    for await (const chunk of stream) {
-      const usage = (chunk as { usage?: { prompt_tokens?: number; completion_tokens?: number } }).usage;
-      if (usage) {
-        if (typeof usage.prompt_tokens === 'number') reportedPromptTokens = usage.prompt_tokens;
-        if (typeof usage.completion_tokens === 'number') reportedCompletionTokens = usage.completion_tokens;
+      sendEvent('delta', {
+        text: delta,
+        ttftMs,
+        elapsedMs: Math.round(elapsedMs),
+        chunkTokens,
+        tokensPerSec: chunkTokens > 2 ? estimatedTps : null,
+      });
+    };
+
+    try {
+      const stream = hfClient.chatCompletionStream(
+        {
+          model: cleanModel,
+          messages,
+          max_tokens: safeMaxTokens,
+          temperature: safeTemp,
+        },
+        { signal: controller.signal }
+      );
+
+      for await (const chunk of stream) {
+        const usage = (chunk as { usage?: { prompt_tokens?: number; completion_tokens?: number } }).usage;
+        if (usage) {
+          if (typeof usage.prompt_tokens === 'number') reportedPromptTokens = usage.prompt_tokens;
+          if (typeof usage.completion_tokens === 'number') reportedCompletionTokens = usage.completion_tokens;
+        }
+
+        const delta = chunk.choices?.[0]?.delta?.content ?? '';
+        if (delta) emitDelta(delta);
+      }
+    } catch (chatErr) {
+      const chatMsg = formatErrorMessage(chatErr);
+      const isNotChat =
+        /not a chat model|not a conversational|conversational|chat completion/i.test(chatMsg);
+      if (clientClosed || timedOut || fullText.length > 0 || !isNotChat) {
+        throw chatErr;
       }
 
-      const delta = chunk.choices?.[0]?.delta?.content ?? '';
-      if (delta) {
-        if (firstTokenAt === null) {
-          firstTokenAt = performance.now();
-        }
-        fullText += delta;
-        chunkTokens += 1;
-        const elapsedMs = Math.max(performance.now() - startedAt, 1);
-        const ttftMs = Math.round(firstTokenAt - startedAt);
-        const genMs = Math.max(performance.now() - firstTokenAt, 1);
-        const estimatedTps = Number(((chunkTokens / genMs) * 1000).toFixed(1));
+      // Automatic fallback to raw text-generation streaming for base / non-chat checkpoints
+      const formattedPrompt =
+        typeof systemPrompt === 'string' && systemPrompt.trim()
+          ? `${systemPrompt.trim().slice(0, 12000)}\n\nUser: ${prompt.trim().slice(0, 8000)}\nAssistant:`
+          : prompt.trim().slice(0, 8000);
 
-        sendEvent('delta', {
-          text: delta,
-          ttftMs,
-          elapsedMs: Math.round(elapsedMs),
-          chunkTokens,
-          tokensPerSec: chunkTokens > 2 ? estimatedTps : null,
-        });
+      const tgStream = hfClient.textGenerationStream(
+        {
+          model: cleanModel,
+          inputs: formattedPrompt,
+          parameters: {
+            max_new_tokens: safeMaxTokens,
+            temperature: safeTemp > 0 ? safeTemp : undefined,
+            do_sample: safeTemp > 0,
+            return_full_text: false,
+          },
+        },
+        { signal: controller.signal }
+      );
+
+      for await (const chunk of tgStream) {
+        if (chunk.token?.special) continue;
+        const delta = chunk.token?.text ?? '';
+        if (delta) emitDelta(delta);
+        if (chunk.details?.generated_tokens) {
+          reportedCompletionTokens = chunk.details.generated_tokens;
+        }
       }
     }
 
@@ -722,9 +771,12 @@ app.post('/api/hf/benchmark', async (req: Request, res: Response) => {
     let status = isAbort ? 408 : 502;
     if (timedOut || isAbort) {
       friendly = `Benchmark request to "${cleanModel}" timed out after 90 seconds.`;
+    } else if (/not a chat model|not a conversational|not supported for task/i.test(rawMsg)) {
+      status = 400;
+      friendly = `"${cleanModel}" does not support chat or text-generation inference on Hugging Face (it may be an audio/multimodal or base-only checkpoint). Try a hosted chat/instruct model instead.`;
     } else if (/not supported|not found|404|400|no inference provider/i.test(rawMsg)) {
       status = 404;
-      friendly = `"${cleanModel}" is not currently served by a Hugging Face serverless Inference Provider. You can benchmark its detected base model or deploy this model to an Inference Endpoint. (${rawMsg})`;
+      friendly = `"${cleanModel}" is not currently served by a Hugging Face serverless Inference Provider. Select a hosted chat/instruct model or deploy this model to an Inference Endpoint. (${rawMsg})`;
     } else if (/401|403|unauthorized|forbidden|permission/i.test(rawMsg)) {
       status = 403;
       friendly = `Authentication or Inference Provider permission denied for "${cleanModel}". Ensure your HF_TOKEN includes Inference permissions. (${rawMsg})`;
@@ -995,7 +1047,7 @@ Evaluation Prompts requirements:
   }
 });
 
-// Multi-turn AI assistant grounded in the selected model & generated files
+// Multi-turn AI assistant grounded in the selected model & generated files (streams real work steps via SSE)
 app.post('/api/ai/chat', async (req: Request, res: Response) => {
   const { model, systemPrompt = '', modelCard = '', history = [], message = '' } = req.body ?? {};
   if (typeof message !== 'string' || !message.trim()) {
@@ -1011,13 +1063,52 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
     return;
   }
 
-  const recentHistory = Array.isArray(history)
-    ? history
-        .slice(-8)
-        .filter((h: unknown): h is { role: string; content: string } => Boolean(h && typeof h === 'object'))
-        .map((h) => `${h.role === 'user' ? 'User' : 'Assistant'}: ${String(h.content ?? '').slice(0, 2000)}`)
-        .join('\n\n')
-    : '';
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  let clientClosed = false;
+  res.on('close', () => {
+    if (!res.writableEnded) clientClosed = true;
+  });
+
+  const activityLog: Array<{ id: string; label: string; detail?: string; status: 'running' | 'done' }> = [];
+
+  const sendEvent = (event: string, data: unknown) => {
+    if (!res.writableEnded && !clientClosed) {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    }
+  };
+
+  const emitActivity = (step: { id: string; label: string; detail?: string; status: 'running' | 'done' }) => {
+    const idx = activityLog.findIndex((s) => s.id === step.id);
+    if (idx === -1) activityLog.push(step);
+    else activityLog[idx] = step;
+    sendEvent('activity', step);
+  };
+
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded && !clientClosed) {
+      res.write(': keepalive\n\n');
+    }
+  }, 5000);
+
+  // Step 1: Real model metadata inspection
+  const contextParts: string[] = [];
+  if (model?.fineTuningMethod) contextParts.push(String(model.fineTuningMethod));
+  if (model?.adapterConfig) contextParts.push('adapter_config.json');
+  if (model?.tokenizerConfig?.has_chat_template) contextParts.push('chat template');
+  if (model?.trainerState) contextParts.push('trainer_state.json');
+
+  const modelIdLabel = model?.id ? String(model.id) : 'active workspace';
+  emitActivity({
+    id: 'context',
+    label: `Reading metadata for ${modelIdLabel}`,
+    detail: contextParts.length > 0 ? contextParts.join(' · ') : 'Repository summary',
+    status: 'running',
+  });
 
   const modelContext = model
     ? {
@@ -1032,6 +1123,40 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
         hasTrainerState: Boolean(model.trainerState),
       }
     : null;
+
+  emitActivity({
+    id: 'context',
+    label: `Read metadata for ${modelIdLabel}`,
+    detail: contextParts.length > 0 ? contextParts.join(' · ') : 'Repository summary loaded',
+    status: 'done',
+  });
+
+  // Step 2: Real live drafts & conversation context
+  const spStr = String(systemPrompt ?? '').slice(0, 8000);
+  const mcStr = String(modelCard ?? '').slice(0, 10000);
+  const historyList = Array.isArray(history)
+    ? history
+        .slice(-8)
+        .filter((h: unknown): h is { role: string; content: string } => Boolean(h && typeof h === 'object'))
+    : [];
+  const recentHistory = historyList
+    .map((h) => `${h.role === 'user' ? 'User' : 'Assistant'}: ${String(h.content ?? '').slice(0, 2000)}`)
+    .join('\n\n');
+
+  const draftNotes = [
+    spStr.trim() ? `system_prompt.md (${(spStr.length / 1024).toFixed(1)} KB)` : 'system_prompt.md (empty)',
+    mcStr.trim() ? `README.md (${(mcStr.length / 1024).toFixed(1)} KB)` : 'README.md (empty)',
+  ];
+  if (historyList.length > 0) {
+    draftNotes.push(`${historyList.length} prior msg${historyList.length === 1 ? '' : 's'}`);
+  }
+
+  emitActivity({
+    id: 'drafts',
+    label: 'Reviewed live editor drafts',
+    detail: draftNotes.join(' · '),
+    status: 'done',
+  });
 
   const systemInstruction = `You are an interactive AI Assistant embedded inside ModelDeck, a Hugging Face fine-tuned model workbench.
 Help the user refine their system prompt (system_prompt.md), improve their Hugging Face model card (README.md), configure deployment snippets (transformers, vLLM, TGI, Ollama), interpret training loss curves, or sharpen safety guardrails.
@@ -1054,16 +1179,24 @@ When the user asks you to edit, rewrite, expand, or add a section to either the 
 ${JSON.stringify(modelContext, null, 2)}
 
 Current system_prompt.md:
-${String(systemPrompt).slice(0, 8000) || '(Not generated yet)'}
+${spStr || '(Not generated yet)'}
 
 Current README.md (Model Card):
-${String(modelCard).slice(0, 10000) || '(Not generated yet)'}
+${mcStr || '(Not generated yet)'}
 
 ${recentHistory ? `Recent Conversation:\n${recentHistory}\n\n` : ''}User Request:
 ${message.trim().slice(0, 3000)}`;
 
+  // Step 3: Live streaming generation
+  emitActivity({
+    id: 'generate',
+    label: 'Drafting response',
+    detail: 'Connecting to assistant model...',
+    status: 'running',
+  });
+
   try {
-    const interaction = await ai.interactions.create({
+    const stream = await ai.interactions.create({
       model: GEMINI_FAST_MODEL,
       system_instruction: systemInstruction,
       input: promptInput,
@@ -1073,19 +1206,71 @@ ${message.trim().slice(0, 3000)}`;
         mime_type: 'application/json',
         schema,
       },
+      stream: true,
       store: false,
     });
 
-    if (interaction.status && interaction.status !== 'completed') {
-      res.status(502).json({ error: `Assistant did not finish generating (status: ${interaction.status}). Please retry.` });
+    let fullText = '';
+    let lastEmitAt = 0;
+    let detectedTarget: 'systemPrompt' | 'modelCard' | null = null;
+    let streamErrMsg: string | null = null;
+
+    for await (const ev of stream) {
+      if (clientClosed) break;
+      if (ev.event_type === 'error') {
+        const errObj = (ev as unknown as { error?: { message?: string } }).error;
+        streamErrMsg = errObj?.message || 'Upstream AI stream interrupted.';
+        break;
+      }
+      if (ev.event_type === 'step.delta' && ev.delta?.type === 'text' && ev.delta.text) {
+        fullText += ev.delta.text;
+        const now = Date.now();
+        if (now - lastEmitAt > 180) {
+          lastEmitAt = now;
+          if (!detectedTarget) {
+            const match = fullText.match(/"patchTarget"\s*:\s*"(systemPrompt|modelCard)"/);
+            if (match?.[1] === 'systemPrompt' || match?.[1] === 'modelCard') {
+              detectedTarget = match[1];
+            }
+          }
+          emitActivity({
+            id: 'generate',
+            label: detectedTarget
+              ? `Drafting edit for ${detectedTarget === 'systemPrompt' ? 'system_prompt.md' : 'README.md'}`
+              : 'Generating response',
+            detail: `${(fullText.length / 1024).toFixed(1)} KB received`,
+            status: 'running',
+          });
+        }
+      }
+    }
+
+    if (clientClosed) {
+      res.end();
       return;
     }
 
-    const raw = interaction.output_text?.trim();
-    if (!raw) {
-      res.status(502).json({ error: 'Assistant returned an empty response.' });
+    if (streamErrMsg) {
+      sendEvent('error', { message: `Assistant request failed: ${streamErrMsg}` });
+      res.end();
       return;
     }
+
+    const raw = fullText.trim();
+    if (!raw) {
+      sendEvent('error', { message: 'Assistant returned an empty response.' });
+      res.end();
+      return;
+    }
+
+    emitActivity({
+      id: 'generate',
+      label: detectedTarget
+        ? `Drafted edit for ${detectedTarget === 'systemPrompt' ? 'system_prompt.md' : 'README.md'}`
+        : 'Generated response',
+      detail: `${(raw.length / 1024).toFixed(1)} KB received`,
+      status: 'done',
+    });
 
     const parsed = extractJsonObject<{
       reply: string;
@@ -1098,9 +1283,22 @@ ${message.trim().slice(0, 3000)}`;
     const validPatch =
       parsed.hasPatch &&
       (parsed.patchTarget === 'systemPrompt' || parsed.patchTarget === 'modelCard') &&
+      typeof parsed.patchContent === 'string' &&
       parsed.patchContent.trim().length > 20;
 
-    res.json({
+    // Step 4: Real validation summary
+    emitActivity({
+      id: 'validate',
+      label: validPatch
+        ? `Prepared patch for ${parsed.patchTarget === 'systemPrompt' ? 'system_prompt.md' : 'README.md'}`
+        : 'Checked document edits',
+      detail: validPatch
+        ? `${(parsed.patchContent.length / 1024).toFixed(1)} KB · ${parsed.patchSummary || 'Ready to apply'}`
+        : 'No file changes needed',
+      status: 'done',
+    });
+
+    sendEvent('done', {
       reply: parsed.reply,
       patch: validPatch
         ? {
@@ -1109,12 +1307,14 @@ ${message.trim().slice(0, 3000)}`;
             content: parsed.patchContent,
           }
         : null,
+      activity: activityLog,
     });
+    res.end();
   } catch (err) {
-    const status = extractGeminiStatus(err);
-    res.status(status && status >= 400 && status < 600 ? status : 502).json({
-      error: `Assistant request failed: ${formatErrorMessage(err)}`,
-    });
+    sendEvent('error', { message: `Assistant request failed: ${formatErrorMessage(err)}` });
+    res.end();
+  } finally {
+    clearInterval(heartbeat);
   }
 });
 
@@ -1181,6 +1381,187 @@ Actual Model Output: ${String(output).slice(0, 8000)}`,
     res.json(extractJsonObject<Record<string, unknown>>(raw));
   } catch (err) {
     res.status(502).json({ error: `Evaluation failed: ${formatErrorMessage(err)}` });
+  }
+});
+
+// Polar.sh billing provider helpers (never exposes secret tokens or raw URLs)
+function resolveSafeAppOrigin(req: Request): string {
+  const configured = process.env.APP_URL?.trim();
+  if (configured && configured !== 'MY_APP_URL') {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.origin;
+      }
+    } catch {
+      // fall back to request host
+    }
+  }
+  const rawHost = req.get('x-forwarded-host')?.split(',')[0]?.trim() || req.get('host') || `localhost:${PORT}`;
+  const safeHost = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost) ? rawHost : `localhost:${PORT}`;
+  const rawProto = req.get('x-forwarded-proto')?.split(',')[0]?.trim() || (IS_PROD ? 'https' : req.protocol);
+  const safeProto = rawProto === 'https' || rawProto === 'http' ? rawProto : IS_PROD ? 'https' : 'http';
+  return `${safeProto}://${safeHost}`;
+}
+
+function getPolarApiBase(): string {
+  const serverEnv = (process.env.POLAR_SERVER || 'production').trim().toLowerCase();
+  return serverEnv === 'sandbox' ? 'https://sandbox-api.polar.sh' : 'https://api.polar.sh';
+}
+
+function getPolarProductId(plan: 'pro' | 'team', interval: 'monthly' | 'annual'): string {
+  if (plan === 'pro') {
+    return (interval === 'monthly' ? process.env.POLAR_PRO_MONTHLY_PRODUCT_ID : process.env.POLAR_PRO_ANNUAL_PRODUCT_ID)?.trim() || '';
+  }
+  return (interval === 'monthly' ? process.env.POLAR_TEAM_MONTHLY_PRODUCT_ID : process.env.POLAR_TEAM_ANNUAL_PRODUCT_ID)?.trim() || '';
+}
+
+function getValidatedPolarCheckoutUrl(plan: 'pro' | 'team'): string | null {
+  const raw = (plan === 'pro' ? process.env.POLAR_PRO_CHECKOUT_URL : process.env.POLAR_TEAM_CHECKOUT_URL)?.trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.protocol === 'https:' && (host === 'polar.sh' || host.endsWith('.polar.sh'))) {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+app.get('/api/billing/config', (_req: Request, res: Response) => {
+  const hasPolarToken = Boolean(process.env.POLAR_ACCESS_TOKEN?.trim());
+  const hasPolarProduct = Boolean(
+    getPolarProductId('pro', 'monthly') ||
+      getPolarProductId('pro', 'annual') ||
+      getPolarProductId('team', 'monthly') ||
+      getPolarProductId('team', 'annual')
+  );
+  const polarApiEnabled = hasPolarToken && hasPolarProduct;
+  const polarLinkEnabled = Boolean(getValidatedPolarCheckoutUrl('pro') || getValidatedPolarCheckoutUrl('team'));
+  const mode = (process.env.POLAR_SERVER || 'production').trim().toLowerCase() === 'sandbox' ? 'sandbox' : 'production';
+  const provider = polarApiEnabled || polarLinkEnabled ? 'polar' : 'unconfigured';
+  res.json({ provider, polarEnabled: provider === 'polar', mode });
+});
+
+app.post('/api/billing/checkout', async (req: Request, res: Response) => {
+  const body = req.body as { plan?: unknown; interval?: unknown; email?: unknown };
+  const plan = body?.plan === 'pro' || body?.plan === 'team' ? body.plan : null;
+  const interval = body?.interval === 'monthly' || body?.interval === 'annual' ? body.interval : null;
+
+  if (!plan || !interval) {
+    res.status(400).json({ error: 'Invalid plan or billing interval.' });
+    return;
+  }
+
+  let customerEmail: string | undefined;
+  if (typeof body.email === 'string') {
+    const trimmed = body.email.trim();
+    if (trimmed.length > 0 && trimmed.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+      customerEmail = trimmed;
+    }
+  }
+
+  const polarToken = process.env.POLAR_ACCESS_TOKEN?.trim();
+  const productId = getPolarProductId(plan, interval);
+
+  if (polarToken && productId) {
+    try {
+      const origin = resolveSafeAppOrigin(req);
+      const payload: Record<string, unknown> = {
+        products: [productId],
+        success_url: `${origin}/?checkout_id={CHECKOUT_ID}`,
+      };
+      if (customerEmail) {
+        payload.customer_email = customerEmail;
+      }
+
+      const polarRes = await fetch(`${getPolarApiBase()}/v1/checkouts/`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${polarToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+
+      const polarData = (await polarRes.json().catch(() => ({}))) as {
+        url?: string;
+        detail?: string | Array<{ msg?: string }>;
+        error_description?: string;
+      };
+
+      if (!polarRes.ok || !polarData.url) {
+        const detailMsg = Array.isArray(polarData.detail)
+          ? polarData.detail.map((d) => d.msg).filter(Boolean).join(', ')
+          : typeof polarData.detail === 'string'
+          ? polarData.detail
+          : polarData.error_description;
+        res.status(502).json({
+          error: detailMsg || `Polar.sh could not create a checkout session (HTTP ${polarRes.status}). Check your Polar token and Product IDs.`,
+        });
+        return;
+      }
+
+      // Confirm returned URL uses HTTPS and a polar.sh domain before forwarding
+      const parsedUrl = new URL(polarData.url);
+      const host = parsedUrl.hostname.toLowerCase();
+      if (parsedUrl.protocol !== 'https:' || !(host === 'polar.sh' || host.endsWith('.polar.sh'))) {
+        res.status(502).json({ error: 'Received an unexpected checkout URL from Polar.sh.' });
+        return;
+      }
+
+      res.json({ url: parsedUrl.toString(), provider: 'polar' });
+      return;
+    } catch (err) {
+      res.status(502).json({ error: `Polar.sh checkout failed: ${formatErrorMessage(err)}` });
+      return;
+    }
+  }
+
+  const hostedUrl = getValidatedPolarCheckoutUrl(plan);
+  if (hostedUrl) {
+    res.json({ url: hostedUrl, provider: 'polar' });
+    return;
+  }
+
+  res.status(503).json({
+    error:
+      'Polar.sh is not connected yet. Add POLAR_ACCESS_TOKEN and your Polar Product IDs (or POLAR_PRO_CHECKOUT_URL / POLAR_TEAM_CHECKOUT_URL) in Settings -> Secrets to enable live checkout.',
+  });
+});
+
+// Verify a completed Polar.sh checkout session server-side
+app.get('/api/billing/verify', async (req: Request, res: Response) => {
+  const checkoutId = typeof req.query.checkout_id === 'string' ? req.query.checkout_id.trim() : '';
+  if (!/^[0-9a-f-]{8,64}$/i.test(checkoutId)) {
+    res.status(400).json({ error: 'Invalid checkout_id format.' });
+    return;
+  }
+
+  const polarToken = process.env.POLAR_ACCESS_TOKEN?.trim();
+  if (!polarToken) {
+    res.status(503).json({ error: 'POLAR_ACCESS_TOKEN is not configured on the server.' });
+    return;
+  }
+
+  try {
+    const polarRes = await fetch(`${getPolarApiBase()}/v1/checkouts/${encodeURIComponent(checkoutId)}`, {
+      headers: { Authorization: `Bearer ${polarToken}` },
+    });
+    if (!polarRes.ok) {
+      res.status(polarRes.status).json({ error: `Unable to verify checkout session (HTTP ${polarRes.status}).` });
+      return;
+    }
+    const data = (await polarRes.json()) as { status?: string; product_id?: string };
+    res.json({
+      verified: data.status === 'succeeded' || data.status === 'confirmed',
+      status: data.status ?? 'unknown',
+    });
+  } catch (err) {
+    res.status(502).json({ error: `Checkout verification failed: ${formatErrorMessage(err)}` });
   }
 });
 

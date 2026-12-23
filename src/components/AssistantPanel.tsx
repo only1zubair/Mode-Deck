@@ -1,13 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { ArrowUp, Check, Loader2 } from 'lucide-react';
-import type { ChatMessage, HfModelDetails } from '../types';
+import { ArrowUp, Check, ChevronDown, Loader2 } from 'lucide-react';
+import type { AssistantActivityStep, ChatMessage, HfModelDetails } from '../types';
 
 interface AssistantPanelProps {
   model: HfModelDetails;
   messages: ChatMessage[];
   loading: boolean;
+  activity?: AssistantActivityStep[];
   error: string | null;
   onSend: (message: string) => void;
   onApplyPatch: (patch: NonNullable<ChatMessage['patch']>) => void;
@@ -21,21 +22,71 @@ const QUICK_PROMPTS = [
   'Explain what the model architecture and fine-tuning settings mean',
 ];
 
+function ActivityStepsList({ steps }: { steps: AssistantActivityStep[] }) {
+  return (
+    <ul className="space-y-2">
+      {steps.map((step) => {
+        const isDone = step.status === 'done';
+        return (
+          <li key={step.id} className="flex items-start gap-2.5 text-[12px] leading-snug">
+            <span className="mt-[1px] shrink-0 w-4 h-4 flex items-center justify-center">
+              {isDone ? (
+                <span className="w-3.5 h-3.5 rounded-full bg-[#34C759]/15 dark:bg-[#30D158]/18 flex items-center justify-center">
+                  <Check className="w-2.5 h-2.5 text-[#248A3D] dark:text-[#30D158]" strokeWidth={2.5} />
+                </span>
+              ) : (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0071E3] dark:text-[#2997FF]" />
+              )}
+            </span>
+            <div className="min-w-0 flex-1 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+              <span
+                className={
+                  isDone
+                    ? 'text-[#6E6E73] dark:text-[#A1A1A6] font-medium'
+                    : 'text-[#1D1D1F] dark:text-[#F5F5F7] font-medium'
+                }
+              >
+                {step.label}
+              </span>
+              {step.detail && (
+                <span className="text-[11px] text-[#86868B] dark:text-[#8E8E93] tabular-nums">
+                  {step.detail}
+                </span>
+              )}
+            </div>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 export function AssistantPanel({
   model,
   messages,
   loading,
+  activity = [],
   error,
   onSend,
   onApplyPatch,
   appliedPatchIds,
 }: AssistantPanelProps) {
   const [input, setInput] = useState('');
+  const [expandedActivityIds, setExpandedActivityIds] = useState<Set<string>>(() => new Set());
   const endRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, loading]);
+  }, [messages.length, loading, activity.length]);
+
+  const toggleActivity = (id: string) => {
+    setExpandedActivityIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -85,8 +136,37 @@ export function AssistantPanel({
           messages.map((msg) => {
             const isUser = msg.role === 'user';
             const isApplied = appliedPatchIds.has(msg.id);
+            const hasActivity = !isUser && Boolean(msg.activity && msg.activity.length > 0);
+            const isActivityOpen = expandedActivityIds.has(msg.id);
+            const stepCount = msg.activity?.length ?? 0;
             return (
               <div key={msg.id} className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
+                {hasActivity && msg.activity && (
+                  <div className="mb-1.5 max-w-[82%] w-full">
+                    <button
+                      type="button"
+                      onClick={() => toggleActivity(msg.id)}
+                      aria-expanded={isActivityOpen}
+                      className="inline-flex items-center gap-1.5 px-1 py-0.5 text-[12px] font-medium text-[#6E6E73] dark:text-[#A1A1A6] hover:text-[#1D1D1F] dark:hover:text-[#F5F5F7] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                          isActivityOpen ? 'rotate-180' : ''
+                        }`}
+                      />
+                      <span>{isActivityOpen ? 'Hide work' : 'Show work'}</span>
+                      <span className="text-[#86868B] dark:text-[#8E8E93] tabular-nums">
+                        · {stepCount} {stepCount === 1 ? 'step' : 'steps'}
+                      </span>
+                    </button>
+                    {isActivityOpen && (
+                      <div className="mt-1.5 liquid-glass-card rounded-2xl px-4 py-3">
+                        <ActivityStepsList steps={msg.activity} />
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div
                   className={`max-w-[82%] rounded-[22px] px-5 py-3 text-[14px] leading-relaxed ${
                     isUser
@@ -135,9 +215,27 @@ export function AssistantPanel({
         )}
 
         {loading && (
-          <div className="flex items-center gap-2 text-[13px] text-[#6E6E73] dark:text-[#A1A1A6]">
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0071E3] dark:text-[#2997FF]" />
-            Thinking...
+          <div className="flex flex-col items-start">
+            <div className="max-w-[82%] w-full sm:w-auto sm:min-w-[320px] liquid-glass-card rounded-2xl px-4 py-3.5 space-y-2.5">
+              {activity.length === 0 ? (
+                <div className="flex items-center gap-2.5 text-[12px] font-medium text-[#6E6E73] dark:text-[#A1A1A6]">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0071E3] dark:text-[#2997FF] shrink-0" />
+                  <span>Connecting to assistant...</span>
+                </div>
+              ) : (
+                <>
+                  <div className="flex items-center justify-between gap-4 pb-2 border-b border-black/[0.06] dark:border-white/[0.06]">
+                    <span className="text-[12px] font-semibold tracking-[-0.01em] text-[#1D1D1F] dark:text-[#F5F5F7]">
+                      Working
+                    </span>
+                    <span className="text-[11px] text-[#86868B] dark:text-[#8E8E93] tabular-nums">
+                      {activity.filter((s) => s.status === 'done').length}/{activity.length} done
+                    </span>
+                  </div>
+                  <ActivityStepsList steps={activity} />
+                </>
+              )}
+            </div>
           </div>
         )}
 

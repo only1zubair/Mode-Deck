@@ -1,4 +1,5 @@
 import type {
+  AssistantActivityStep,
   BenchmarkEvaluation,
   ChatMessage,
   HfModelDetails,
@@ -136,13 +137,16 @@ export async function analyzeModelWithAi(
   return result;
 }
 
-export async function sendAssistantMessage(payload: {
-  model: HfModelDetails | null;
-  systemPrompt: string;
-  modelCard: string;
-  history: ChatMessage[];
-  message: string;
-}): Promise<{ reply: string; patch: ChatMessage['patch'] }> {
+export async function sendAssistantMessage(
+  payload: {
+    model: HfModelDetails | null;
+    systemPrompt: string;
+    modelCard: string;
+    history: ChatMessage[];
+    message: string;
+  },
+  onActivity?: (step: AssistantActivityStep) => void
+): Promise<{ reply: string; patch: ChatMessage['patch']; activity?: AssistantActivityStep[] }> {
   const res = await fetch('/api/ai/chat', {
     method: 'POST',
     headers: makeHeaders(null, true),
@@ -151,7 +155,57 @@ export async function sendAssistantMessage(payload: {
       history: payload.history.map((m) => ({ role: m.role, content: m.content })),
     }),
   });
-  return parseJsonResponse<{ reply: string; patch: ChatMessage['patch'] }>(res);
+  if (!res.ok) throw new Error(await parseError(res));
+
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('text/event-stream')) {
+    return parseJsonResponse<{ reply: string; patch: ChatMessage['patch']; activity?: AssistantActivityStep[] }>(res);
+  }
+  if (!res.body) {
+    throw new Error('No response stream received from assistant.');
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let result: { reply: string; patch: ChatMessage['patch']; activity?: AssistantActivityStep[] } | null = null;
+  let streamError: string | null = null;
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const blocks = buffer.split('\n\n');
+    buffer = blocks.pop() ?? '';
+
+    for (const block of blocks) {
+      let eventName = 'message';
+      let dataLine = '';
+      for (const line of block.split('\n')) {
+        if (line.startsWith(':')) continue;
+        if (line.startsWith('event:')) eventName = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataLine += line.slice(5).trim();
+      }
+      if (!dataLine) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(dataLine);
+      } catch {
+        continue;
+      }
+      if (eventName === 'activity' && onActivity && parsed && typeof parsed === 'object') {
+        onActivity(parsed as AssistantActivityStep);
+      } else if (eventName === 'done') {
+        result = parsed as { reply: string; patch: ChatMessage['patch']; activity?: AssistantActivityStep[] };
+      } else if (eventName === 'error' && parsed && typeof parsed === 'object') {
+        streamError = (parsed as { message?: string }).message || 'Assistant request failed.';
+      }
+    }
+  }
+
+  if (streamError) throw new Error(streamError);
+  if (!result) throw new Error('Assistant stream ended before finishing. Please retry.');
+  return result;
 }
 
 export async function pushFilesToHuggingFace(

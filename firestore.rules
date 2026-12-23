@@ -44,6 +44,63 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidPhotoUrl(data) {
+      return !('photoUrl' in data)
+        || (data.photoUrl is string
+          && data.photoUrl.size() <= 512
+          && data.photoUrl.matches('^(https://[^\\s]+)?$'));
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'userId',
+          'displayName',
+          'handle',
+          'role',
+          'organization',
+          'bio',
+          'defaultTheme',
+          'defaultTab',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'displayName',
+          'handle',
+          'role',
+          'organization',
+          'bio',
+          'photoUrl',
+          'defaultTheme',
+          'defaultTab',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.userId is string
+        && data.userId == userId
+        && isValidId(data.userId)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 80
+        && data.handle is string
+        && data.handle.size() <= 40
+        && data.handle.matches('^[a-z0-9_\\-]*$')
+        && data.role is string
+        && data.role.size() <= 64
+        && data.organization is string
+        && data.organization.size() <= 80
+        && data.bio is string
+        && data.bio.size() <= 280
+        && isValidPhotoUrl(data)
+        && data.defaultTheme is string
+        && data.defaultTheme in ['system', 'light', 'dark']
+        && data.defaultTab is string
+        && data.defaultTab in ['overview', 'system-prompt', 'model-card', 'benchmarks', 'assistant']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // Strictly owner-isolated Hugging Face token document
     match /users/{userId}/secrets/{secretId} {
       allow get: if isVerifiedOwner(userId)
@@ -71,6 +128,48 @@ service cloud.firestore {
       allow delete: if isVerifiedOwner(userId)
         && isValidId(userId)
         && secretId == 'huggingface';
+    }
+
+    // Strictly owner-isolated user profile and workspace preferences document
+    match /users/{userId}/profile/{profileId} {
+      allow get: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && profileId == 'default';
+
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && profileId == 'default'
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && profileId == 'default'
+        && isValidUserProfile(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update profile details
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'handle',
+            'role',
+            'organization',
+            'bio',
+            'photoUrl',
+            'defaultTheme',
+            'defaultTab',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && profileId == 'default';
     }
   }
 }
